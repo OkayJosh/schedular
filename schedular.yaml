@@ -1,0 +1,1237 @@
+openapi: 3.0.3
+info:
+  title: NOSS — Nigeria Open Scheduling System API
+  version: 1.0.0
+  description: >
+    NOSS is a scheduling-only automation platform for Nigeria:
+    users sign in with Google, create schedules (airtime, transfer, SMS, news digest, food order, betting reminder, etc.),
+    and NOSS executes them via pluggable provider adapters.
+
+    Core guarantees:
+    - Idempotent execution per schedule occurrence (schedule_id + run_at)
+    - Audit trail: every run produces an Execution record
+    - Safe retries with backoff, and pause/stop controls
+    - No “wallet” required: execution uses stored provider credentials or user authorization where applicable
+    - WhatsApp Business templates and LLM prompts are first-class connectors that can be scheduled via the same API
+
+servers:
+  - url: https://api.noss.ng/v1
+    description: Production
+  - url: https://sandbox.api.noss.ng/v1
+    description: Sandbox
+
+tags:
+  - name: Auth
+  - name: Me
+  - name: Providers
+  - name: Connections
+  - name: Schedules
+  - name: Executions
+  - name: Templates
+  - name: News
+  - name: Webhooks
+  - name: Admin
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/google/start:
+    get:
+      tags: [Auth]
+      summary: Start Google OAuth login
+      description: >
+        Redirect user to Google OAuth consent screen.
+        For web apps, frontend usually hits this to get a redirect URL.
+      parameters:
+        - $ref: "#/components/parameters/RedirectUri"
+        - name: state
+          in: query
+          required: false
+          schema: { type: string, maxLength: 2048 }
+      responses:
+        "200":
+          description: OAuth start URL returned
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  auth_url: { type: string, format: uri }
+                  state: { type: string }
+                required: [auth_url]
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /auth/google/callback:
+    post:
+      tags: [Auth]
+      summary: Exchange Google authorization code for NOSS session token
+      description: >
+        Frontend posts the Google OAuth 'code'. NOSS verifies it, creates/updates user record,
+        and returns a NOSS access token (JWT).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code: { type: string }
+                redirect_uri: { type: string, format: uri }
+                state: { type: string }
+              required: [code, redirect_uri]
+      responses:
+        "200":
+          description: Logged in
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokenResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /me:
+    get:
+      tags: [Me]
+      summary: Get current user profile
+      responses:
+        "200":
+          description: Profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /providers:
+    get:
+      tags: [Providers]
+      summary: List available schedule types and provider adapters
+      description: >
+        Returns platform capabilities, provider adapters (airtime, payouts, sms, news, food, betting odds),
+        and which require a user connection (API keys, OAuth, merchant keys).
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: Providers
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderListResponse"
+
+  /connections:
+    get:
+      tags: [Connections]
+      summary: List user connections (provider credentials)
+      responses:
+        "200":
+          description: Connections
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectionListResponse"
+    post:
+      tags: [Connections]
+      summary: Create/attach a provider connection
+      description: >
+        Store provider credentials (encrypted at rest). Some providers may use API keys,
+        others OAuth, others merchant keys. Use the provider's required fields from /providers.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConnectionCreateRequest"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Connection"
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /connections/{connection_id}:
+    get:
+      tags: [Connections]
+      summary: Get one connection
+      parameters:
+        - $ref: "#/components/parameters/ConnectionId"
+      responses:
+        "200":
+          description: Connection
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Connection" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Connections]
+      summary: Delete a connection
+      parameters:
+        - $ref: "#/components/parameters/ConnectionId"
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /schedules:
+    get:
+      tags: [Schedules]
+      summary: List schedules
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [active, paused, archived]
+        - name: type
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/ScheduleType"
+      responses:
+        "200":
+          description: Schedules
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduleListResponse"
+
+    post:
+      tags: [Schedules]
+      summary: Create schedule
+      description: >
+        Creates a schedule with one of the supported types.
+        The payload must match the type-specific schema. The server computes next_run_at.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScheduleCreateRequest"
+            examples:
+              airtime_every_week:
+                summary: Airtime topup weekly
+                value:
+                  name: "Mom airtime"
+                  type: "AIRTIME_TOPUP"
+                  timezone: "Africa/Lagos"
+                  trigger:
+                    kind: "RRULE"
+                    rrule: "FREQ=WEEKLY;BYDAY=FR;BYHOUR=9;BYMINUTE=0;BYSECOND=0"
+                  rules:
+                    max_attempts: 3
+                    retry_policy: { strategy: "EXPONENTIAL", initial_delay_seconds: 60, max_delay_seconds: 900 }
+                    notify: { on_success: true, on_failure: true, channels: ["EMAIL"] }
+                  connection_id: "con_123"
+                  payload:
+                    recipients:
+                      - phone: "+2348012345678"
+                        network: "MTN"
+                        amount_ngn: 500
+              transfer_every_3_days:
+                summary: Transfer ₦1,000 every 3 days
+                value:
+                  name: "Allowance"
+                  type: "BANK_TRANSFER"
+                  timezone: "Africa/Lagos"
+                  trigger:
+                    kind: "INTERVAL"
+                    interval: { every: 3, unit: "DAYS" }
+                  rules:
+                    max_attempts: 5
+                    retry_policy: { strategy: "LINEAR", initial_delay_seconds: 120, max_delay_seconds: 1800 }
+                    notify: { on_success: false, on_failure: true, channels: ["EMAIL", "SMS"] }
+                  connection_id: "con_456"
+                  payload:
+                    amount_ngn: 1000
+                    beneficiary:
+                      name: "John Doe"
+                      bank_code: "999"   # example
+                      account_number: "0123456789"
+                    narration: "Support"
+              whatsapp_weekly:
+                summary: WhatsApp check-in reminder
+                value:
+                  name: "Weekly WhatsApp check-in"
+                  type: "WHATSAPP_MESSAGE"
+                  timezone: "Africa/Lagos"
+                  trigger:
+                    kind: "RRULE"
+                    rrule: "FREQ=WEEKLY;BYDAY=FR;BYHOUR=10;BYMINUTE=0;BYSECOND=0"
+                  rules:
+                    max_attempts: 3
+                    retry_policy: { strategy: "LINEAR", initial_delay_seconds: 90, max_delay_seconds: 600 }
+                    notify: { on_success: false, on_failure: true, channels: ["EMAIL"] }
+                  connection_id: "con_whatsapp"
+                  payload:
+                    to_phone: "+2348012345678"
+                    template_name: "weekly_checkin"
+                    template_data:
+                      name: "Akin"
+                      mood: "on track"
+              llm_daily_digest:
+                summary: Daily AI briefing
+                value:
+                  name: "Morning AI digest"
+                  type: "LLM_PROMPT"
+                  timezone: "Africa/Lagos"
+                  trigger:
+                    kind: "RRULE"
+                    rrule: "FREQ=DAILY;BYHOUR=7;BYMINUTE=30;BYSECOND=0"
+                  rules:
+                    max_attempts: 5
+                    retry_policy: { strategy: "EXPONENTIAL", initial_delay_seconds: 120, max_delay_seconds: 1800 }
+                    notify: { on_success: true, on_failure: true, channels: ["EMAIL"] }
+                  connection_id: "con_ai"
+                  payload:
+                    model: "gpt-4o-mini"
+                    prompt: "Summarize the top Nigerian tech and business headlines and highlight any unusual market moves."
+                    temperature: 0.4
+                    max_tokens: 500
+      responses:
+        "201":
+          description: Created schedule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Schedule"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409":
+          description: Conflict (e.g., duplicate client_idempotency_key)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /schedules/{schedule_id}:
+    get:
+      tags: [Schedules]
+      summary: Get schedule
+      parameters:
+        - $ref: "#/components/parameters/ScheduleId"
+      responses:
+        "200":
+          description: Schedule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Schedule"
+        "404": { $ref: "#/components/responses/NotFound" }
+
+    patch:
+      tags: [Schedules]
+      summary: Update schedule (partial)
+      parameters:
+        - $ref: "#/components/parameters/ScheduleId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SchedulePatchRequest"
+      responses:
+        "200":
+          description: Updated schedule
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Schedule" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+    delete:
+      tags: [Schedules]
+      summary: Archive schedule (soft delete)
+      parameters:
+        - $ref: "#/components/parameters/ScheduleId"
+      responses:
+        "204": { description: Archived }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /schedules/{schedule_id}/pause:
+    post:
+      tags: [Schedules]
+      summary: Pause a schedule
+      parameters:
+        - $ref: "#/components/parameters/ScheduleId"
+      responses:
+        "200":
+          description: Paused
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Schedule" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /schedules/{schedule_id}/resume:
+    post:
+      tags: [Schedules]
+      summary: Resume a schedule
+      parameters:
+        - $ref: "#/components/parameters/ScheduleId"
+      responses:
+        "200":
+          description: Resumed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Schedule" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /schedules/{schedule_id}/executions:
+    get:
+      tags: [Executions]
+      summary: List executions for a schedule
+      parameters:
+        - $ref: "#/components/parameters/ScheduleId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [queued, running, success, failed, canceled, skipped]
+      responses:
+        "200":
+          description: Executions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecutionListResponse"
+
+  /executions/{execution_id}:
+    get:
+      tags: [Executions]
+      summary: Get one execution
+      parameters:
+        - $ref: "#/components/parameters/ExecutionId"
+      responses:
+        "200":
+          description: Execution
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Execution" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /executions/{execution_id}/retry:
+    post:
+      tags: [Executions]
+      summary: Retry a failed execution (admin + owner rules)
+      description: >
+        Creates a new attempt for the same scheduled run. Idempotency is preserved
+        by keeping (schedule_id, run_at) constant and incrementing attempt_count.
+      parameters:
+        - $ref: "#/components/parameters/ExecutionId"
+      responses:
+        "200":
+          description: Retried execution
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Execution" }
+        "409":
+          description: Cannot retry (already success/running or max attempts reached)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /templates/love-message:
+    post:
+      tags: [Templates]
+      summary: Generate a unique love message (for preview)
+      description: >
+        Used by UI to preview a weekly message before enabling an SMS schedule.
+        Server maintains an internal "no-repeat" memory if you pass memory_key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoveMessageRequest"
+      responses:
+        "200":
+          description: Message
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string, maxLength: 480 }
+                required: [message]
+
+  /news/digest/preview:
+    post:
+      tags: [News]
+      summary: Preview Nigeria weekly news digest
+      description: >
+        Returns a digest payload for preview. Actual sending is done by a schedule type NEWS_DIGEST.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewsDigestPreviewRequest"
+      responses:
+        "200":
+          description: Digest
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NewsDigest"
+
+  /webhooks/providers/{provider_key}:
+    post:
+      tags: [Webhooks]
+      summary: Provider webhook receiver (payout/airtime/sms receipts)
+      description: >
+        Receives asynchronous updates from providers (e.g., transfer final status, delivery reports).
+        NOSS verifies signature, then updates Execution records and notifies user if needed.
+      security: []
+      parameters:
+        - name: provider_key
+          in: path
+          required: true
+          schema: { type: string, example: "opay" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: OK }
+
+components:
+  parameters:
+    Page:
+      name: page
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, default: 1 }
+    PerPage:
+      name: per_page
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 200, default: 20 }
+
+    RedirectUri:
+      name: redirect_uri
+      in: query
+      required: true
+      schema: { type: string, format: uri }
+
+    ScheduleId:
+      name: schedule_id
+      in: path
+      required: true
+      schema: { type: string, example: "sch_01J..." }
+
+    ExecutionId:
+      name: execution_id
+      in: path
+      required: true
+      schema: { type: string, example: "exe_01J..." }
+
+    ConnectionId:
+      name: connection_id
+      in: path
+      required: true
+      schema: { type: string, example: "con_01J..." }
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  responses:
+    BadRequest:
+      description: Bad request
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Unauthorized
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string, example: "validation_error" }
+        message: { type: string, example: "payload.recipients[0].phone is invalid" }
+        details:
+          type: object
+          additionalProperties: true
+      required: [error, message]
+
+    AuthTokenResponse:
+      type: object
+      properties:
+        access_token: { type: string }
+        token_type: { type: string, enum: [Bearer], default: "Bearer" }
+        expires_in_seconds: { type: integer, example: 3600 }
+        user: { $ref: "#/components/schemas/User" }
+      required: [access_token, token_type, user]
+
+    User:
+      type: object
+      properties:
+        id: { type: string, example: "usr_01J..." }
+        email: { type: string, format: email }
+        full_name: { type: string }
+        avatar_url: { type: string, format: uri, nullable: true }
+        timezone: { type: string, example: "Africa/Lagos" }
+        created_at: { type: string, format: date-time }
+      required: [id, email, timezone, created_at]
+
+    ProviderListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Provider" }
+        page: { type: integer }
+        per_page: { type: integer }
+        total: { type: integer }
+      required: [items, page, per_page, total]
+
+    Provider:
+      type: object
+      description: >
+        A provider adapter or capability group. Some are "executors"
+        (airtime/payouts/SMS/WhatsApp/LLM prompts), some are "data sources" (odds/news).
+      properties:
+        key: { type: string, example: "termii" }
+        category:
+          type: string
+          enum: [AIRTIME, PAYOUTS, TRANSFER, SMS, NEWS, FOOD, BETTING_ODDS, WHATSAPP, LLM]
+        display_name: { type: string, example: "Termii SMS" }
+        requires_connection: { type: boolean, example: true }
+        connection_fields:
+          type: array
+          items: { $ref: "#/components/schemas/ConnectionField" }
+        supported_schedule_types:
+          type: array
+          items: { $ref: "#/components/schemas/ScheduleType" }
+      required: [key, category, display_name, requires_connection, supported_schedule_types]
+
+    ConnectionField:
+      type: object
+      properties:
+        name: { type: string, example: "api_key" }
+        label: { type: string, example: "API Key" }
+        secret: { type: boolean, example: true }
+        required: { type: boolean, example: true }
+        hint: { type: string, nullable: true }
+      required: [name, label, secret, required]
+
+    ConnectionListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Connection" }
+        page: { type: integer }
+        per_page: { type: integer }
+        total: { type: integer }
+      required: [items, page, per_page, total]
+
+    ConnectionCreateRequest:
+      type: object
+      properties:
+        provider_key:
+          type: string
+          example: "termii"
+        name:
+          type: string
+          example: "My Termii Key"
+        credentials:
+          type: object
+          description: Provider-specific secret payload (encrypted at rest)
+          additionalProperties: true
+      required: [provider_key, name, credentials]
+
+    Connection:
+      type: object
+      properties:
+        id: { type: string, example: "con_01J..." }
+        provider_key: { type: string, example: "termii" }
+        name: { type: string, example: "My Termii Key" }
+        status: { type: string, enum: [active, disabled], default: "active" }
+        created_at: { type: string, format: date-time }
+        last_verified_at: { type: string, format: date-time, nullable: true }
+      required: [id, provider_key, name, status, created_at]
+
+    ScheduleType:
+      type: string
+      enum:
+        - AIRTIME_TOPUP
+        - BANK_TRANSFER
+        - SMS_MESSAGE
+        - NEWS_DIGEST
+        - FOOD_ORDER
+        - BET_REMINDER
+        - WHATSAPP_MESSAGE
+        - LLM_PROMPT
+
+    ScheduleStatus:
+      type: string
+      enum: [active, paused, archived]
+
+    Trigger:
+      type: object
+      description: >
+        Schedule trigger. Prefer RRULE for calendar-like schedules, INTERVAL for every X days, and ONCE for single run.
+      oneOf:
+        - $ref: "#/components/schemas/TriggerRRule"
+        - $ref: "#/components/schemas/TriggerInterval"
+        - $ref: "#/components/schemas/TriggerOnce"
+      discriminator:
+        propertyName: kind
+        mapping:
+          RRULE: "#/components/schemas/TriggerRRule"
+          INTERVAL: "#/components/schemas/TriggerInterval"
+          ONCE: "#/components/schemas/TriggerOnce"
+
+    TriggerRRule:
+      type: object
+      properties:
+        kind: { type: string, enum: [RRULE] }
+        rrule:
+          type: string
+          example: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0;BYSECOND=0"
+        start_at:
+          type: string
+          format: date-time
+          nullable: true
+        end_at:
+          type: string
+          format: date-time
+          nullable: true
+      required: [kind, rrule]
+
+    TriggerInterval:
+      type: object
+      properties:
+        kind: { type: string, enum: [INTERVAL] }
+        interval:
+          $ref: "#/components/schemas/Interval"
+        anchor_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Optional anchor time; if omitted, server uses created_at
+      required: [kind, interval]
+
+    TriggerOnce:
+      type: object
+      properties:
+        kind: { type: string, enum: [ONCE] }
+        run_at: { type: string, format: date-time }
+      required: [kind, run_at]
+
+    Interval:
+      type: object
+      properties:
+        every: { type: integer, minimum: 1, example: 3 }
+        unit: { type: string, enum: [MINUTES, HOURS, DAYS, WEEKS, MONTHS] }
+      required: [every, unit]
+
+    Rules:
+      type: object
+      description: Execution safety rules.
+      properties:
+        max_attempts:
+          type: integer
+          minimum: 1
+          maximum: 20
+          default: 5
+        retry_policy:
+          $ref: "#/components/schemas/RetryPolicy"
+        stop_after_runs:
+          type: integer
+          minimum: 1
+          nullable: true
+          description: Optional. Stop schedule after N successful runs.
+        pause_on_consecutive_failures:
+          type: integer
+          minimum: 1
+          maximum: 10
+          nullable: true
+          description: Optional. Auto-pause schedule after N consecutive failures.
+        notify:
+          $ref: "#/components/schemas/NotifyRule"
+      required: [max_attempts, retry_policy, notify]
+
+    RetryPolicy:
+      type: object
+      properties:
+        strategy:
+          type: string
+          enum: [NONE, LINEAR, EXPONENTIAL]
+          default: EXPONENTIAL
+        initial_delay_seconds:
+          type: integer
+          minimum: 0
+          default: 60
+        max_delay_seconds:
+          type: integer
+          minimum: 60
+          default: 900
+        jitter:
+          type: boolean
+          default: true
+      required: [strategy]
+
+    NotifyRule:
+      type: object
+      properties:
+        on_success: { type: boolean, default: false }
+        on_failure: { type: boolean, default: true }
+        channels:
+          type: array
+          items:
+            type: string
+            enum: [EMAIL, SMS, PUSH]
+          default: [EMAIL]
+      required: [on_success, on_failure, channels]
+
+    ScheduleCreateRequest:
+      type: object
+      properties:
+        client_idempotency_key:
+          type: string
+          nullable: true
+          description: Optional client-side idempotency key to prevent duplicate schedule creation.
+        name:
+          type: string
+          maxLength: 120
+        type: { $ref: "#/components/schemas/ScheduleType" }
+        timezone:
+          type: string
+          default: "Africa/Lagos"
+        trigger:
+          $ref: "#/components/schemas/Trigger"
+        rules:
+          $ref: "#/components/schemas/Rules"
+        connection_id:
+          type: string
+          nullable: true
+          description: Provider connection to use for execution. Required for types that need credentials.
+        payload:
+          $ref: "#/components/schemas/SchedulePayload"
+      required: [name, type, timezone, trigger, rules, payload]
+
+    SchedulePatchRequest:
+      type: object
+      properties:
+        name: { type: string, maxLength: 120 }
+        trigger: { $ref: "#/components/schemas/Trigger" }
+        rules: { $ref: "#/components/schemas/Rules" }
+        connection_id: { type: string, nullable: true }
+        payload: { $ref: "#/components/schemas/SchedulePayload" }
+      additionalProperties: false
+
+    SchedulePayload:
+      description: Type-specific payload.
+      oneOf:
+        - $ref: "#/components/schemas/AirtimePayload"
+        - $ref: "#/components/schemas/BankTransferPayload"
+        - $ref: "#/components/schemas/SmsPayload"
+        - $ref: "#/components/schemas/NewsDigestPayload"
+        - $ref: "#/components/schemas/FoodOrderPayload"
+        - $ref: "#/components/schemas/BetReminderPayload"
+        - $ref: "#/components/schemas/WhatsAppPayload"
+        - $ref: "#/components/schemas/LLMPayload"
+
+    Schedule:
+      type: object
+      properties:
+        id: { type: string, example: "sch_01J..." }
+        user_id: { type: string, example: "usr_01J..." }
+        name: { type: string }
+        type: { $ref: "#/components/schemas/ScheduleType" }
+        status: { $ref: "#/components/schemas/ScheduleStatus" }
+        timezone: { type: string, example: "Africa/Lagos" }
+        trigger: { $ref: "#/components/schemas/Trigger" }
+        rules: { $ref: "#/components/schemas/Rules" }
+        connection_id: { type: string, nullable: true }
+        payload: { $ref: "#/components/schemas/SchedulePayload" }
+        next_run_at: { type: string, format: date-time, nullable: true }
+        last_run_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+      required:
+        - id
+        - user_id
+        - name
+        - type
+        - status
+        - timezone
+        - trigger
+        - rules
+        - payload
+        - created_at
+        - updated_at
+
+    ScheduleListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Schedule" }
+        page: { type: integer }
+        per_page: { type: integer }
+        total: { type: integer }
+      required: [items, page, per_page, total]
+
+    ExecutionStatus:
+      type: string
+      enum: [queued, running, success, failed, canceled, skipped]
+
+    Execution:
+      type: object
+      properties:
+        id: { type: string, example: "exe_01J..." }
+        schedule_id: { type: string, example: "sch_01J..." }
+        user_id: { type: string, example: "usr_01J..." }
+        run_at:
+          type: string
+          format: date-time
+          description: The scheduled occurrence time (immutable).
+        attempt_count:
+          type: integer
+          minimum: 1
+          description: Increments when a retry occurs for the same run_at.
+        status: { $ref: "#/components/schemas/ExecutionStatus" }
+        idempotency_key:
+          type: string
+          example: "sch_01J...:2026-01-10T09:00:00+01:00"
+        provider_key: { type: string, nullable: true, example: "opay" }
+        provider_reference: { type: string, nullable: true }
+        amount_ngn: { type: integer, nullable: true }
+        request_snapshot:
+          type: object
+          additionalProperties: true
+          description: Redacted snapshot (no secrets).
+        response_snapshot:
+          type: object
+          additionalProperties: true
+        error_code: { type: string, nullable: true }
+        error_message: { type: string, nullable: true }
+        started_at: { type: string, format: date-time, nullable: true }
+        finished_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+      required:
+        - id
+        - schedule_id
+        - user_id
+        - run_at
+        - attempt_count
+        - status
+        - idempotency_key
+        - created_at
+
+    ExecutionListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Execution" }
+        page: { type: integer }
+        per_page: { type: integer }
+        total: { type: integer }
+      required: [items, page, per_page, total]
+
+    # --------- Payloads (Type-specific) ---------
+
+    AirtimeNetwork:
+      type: string
+      enum: [MTN, AIRTEL, GLO, ETISALAT_9MOBILE]
+
+    AirtimeRecipient:
+      type: object
+      properties:
+        phone: { type: string, description: E.164, example: "+2348012345678" }
+        network: { $ref: "#/components/schemas/AirtimeNetwork" }
+        amount_ngn: { type: integer, minimum: 50, example: 500 }
+      required: [phone, network, amount_ngn]
+
+    AirtimePayload:
+      type: object
+      properties:
+        recipients:
+          type: array
+          minItems: 1
+          maxItems: 2
+          items: { $ref: "#/components/schemas/AirtimeRecipient" }
+        reference_note:
+          type: string
+          maxLength: 140
+          nullable: true
+      required: [recipients]
+
+    BankBeneficiary:
+      type: object
+      properties:
+        name: { type: string, maxLength: 80 }
+        bank_code:
+          type: string
+          maxLength: 10
+          description: NIP/CBN bank code as required by your payout provider
+        account_number:
+          type: string
+          minLength: 10
+          maxLength: 10
+      required: [name, bank_code, account_number]
+
+    BankTransferPayload:
+      type: object
+      properties:
+        amount_ngn: { type: integer, minimum: 50, example: 1000 }
+        beneficiary: { $ref: "#/components/schemas/BankBeneficiary" }
+        narration: { type: string, maxLength: 80, nullable: true }
+        purpose:
+          type: string
+          maxLength: 60
+          nullable: true
+      required: [amount_ngn, beneficiary]
+
+    SmsPayload:
+      type: object
+      properties:
+        to_phone: { type: string, example: "+2348012345678" }
+        sender_id:
+          type: string
+          maxLength: 11
+          nullable: true
+          description: Provider-dependent; may require pre-approval
+        mode:
+          type: string
+          enum: [STATIC, LOVE_MESSAGE_GENERATED]
+          default: LOVE_MESSAGE_GENERATED
+        message:
+          type: string
+          maxLength: 480
+          nullable: true
+          description: Required when mode=STATIC
+        love_profile:
+          type: object
+          nullable: true
+          description: Used when mode=LOVE_MESSAGE_GENERATED
+          properties:
+            partner_name: { type: string, maxLength: 40, nullable: true }
+            tone:
+              type: string
+              enum: [SOFT, PLAYFUL, DEEP, SPIRITUAL, ROMANTIC]
+              default: ROMANTIC
+            language:
+              type: string
+              enum: [EN, PIDGIN]
+              default: EN
+            memory_key:
+              type: string
+              nullable: true
+              description: Stable key to avoid repeating messages (e.g., "joshuax:partner:+23480...")
+      required: [to_phone]
+
+    NewsDigestPayload:
+      type: object
+      properties:
+        country:
+          type: string
+          default: "NG"
+          example: "NG"
+        categories:
+          type: array
+          items:
+            type: string
+            enum: [POLITICS, BUSINESS, SECURITY, TECH, SPORTS, ENTERTAINMENT]
+          default: [POLITICS, BUSINESS, SECURITY]
+        delivery:
+          type: object
+          properties:
+            channels:
+              type: array
+              items: { type: string, enum: [EMAIL, SMS] }
+              default: [EMAIL]
+            email:
+              type: string
+              format: email
+              nullable: true
+            sms_phone:
+              type: string
+              nullable: true
+          required: [channels]
+        max_items: { type: integer, minimum: 3, maximum: 30, default: 10 }
+        summary_style:
+          type: string
+          enum: [BULLETS, SHORT_PARAGRAPH]
+          default: BULLETS
+      required: [delivery]
+
+    FoodOrderPayload:
+      type: object
+      description: >
+        Food scheduling is typically merchant/partner-based. This payload supports:
+        - merchant integrations (e.g., order creation)
+        - or "reminder-only" to prompt a manual order if API is unavailable
+      properties:
+        mode:
+          type: string
+          enum: [MERCHANT_API, REMINDER_ONLY]
+          default: REMINDER_ONLY
+        vendor_name: { type: string, maxLength: 80, nullable: true }
+        items:
+          type: array
+          nullable: true
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              qty: { type: integer, minimum: 1, default: 1 }
+            required: [name, qty]
+        delivery_address: { type: string, maxLength: 240, nullable: true }
+        note: { type: string, maxLength: 240, nullable: true }
+        budget_ngn: { type: integer, nullable: true }
+      required: [mode]
+
+    BetReminderPayload:
+      type: object
+      description: >
+        Betting execution is usually restricted; NOSS can support reminders + odds fetch + slip suggestion.
+      properties:
+        team: { type: string, maxLength: 80, example: "Arsenal" }
+        league: { type: string, maxLength: 80, example: "EPL" }
+        market:
+          type: string
+          enum: [WIN_DRAW_WIN, OVER_UNDER, BOTH_TEAMS_SCORE]
+          default: WIN_DRAW_WIN
+        reminder_channel:
+          type: string
+          enum: [EMAIL, SMS]
+          default: EMAIL
+        sms_phone: { type: string, nullable: true }
+        email: { type: string, format: email, nullable: true }
+      required: [team, league, reminder_channel]
+
+    WhatsAppPayload:
+      type: object
+      description: Template, media, or free-form WhatsApp message payload.
+      properties:
+        to_phone: { type: string, description: "E.164 (e.g., +2348012345678)" }
+        template_name:
+          type: string
+          nullable: true
+          description: Template name registered with WhatsApp Business API.
+        template_data:
+          type: object
+          additionalProperties: true
+          description: Template parameter map.
+        message:
+          type: string
+          nullable: true
+          description: Free-text fallback when template is not used.
+        media_url:
+          type: string
+          format: uri
+          nullable: true
+        language:
+          type: string
+          default: en
+      required: [to_phone]
+
+    LLMPayload:
+      type: object
+      description: Prompt submission sent to a large language model via connectors.
+      properties:
+        model:
+          type: string
+          example: "gpt-4o-mini"
+        prompt:
+          type: string
+          description: The user-visible instruction or message.
+        temperature:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 2
+          default: 0.7
+        max_tokens:
+          type: integer
+          minimum: 16
+          default: 512
+        stop_sequences:
+          type: array
+          items: { type: string }
+          description: Optional tokens that signal the model to stop generating.
+        context:
+          type: array
+          items:
+            type: object
+            properties:
+              role:
+                type: string
+                enum: [user, assistant, system]
+              content: { type: string }
+          description: Optional chat history hints.
+      required: [model, prompt]
+
+    # --------- Preview schemas ---------
+
+    LoveMessageRequest:
+      type: object
+      properties:
+        partner_name: { type: string, maxLength: 40, nullable: true }
+        tone:
+          type: string
+          enum: [SOFT, PLAYFUL, DEEP, SPIRITUAL, ROMANTIC]
+          default: ROMANTIC
+        language:
+          type: string
+          enum: [EN, PIDGIN]
+          default: EN
+        memory_key:
+          type: string
+          nullable: true
+          description: Stable key to avoid repeats across previews (optional).
+      required: []
+
+    NewsDigestPreviewRequest:
+      type: object
+      properties:
+        categories:
+          type: array
+          items:
+            type: string
+            enum: [POLITICS, BUSINESS, SECURITY, TECH, SPORTS, ENTERTAINMENT]
+          default: [POLITICS, BUSINESS, SECURITY]
+        max_items: { type: integer, minimum: 3, maximum: 30, default: 10 }
+      required: []
+
+    NewsDigest:
+      type: object
+      properties:
+        generated_at: { type: string, format: date-time }
+        country: { type: string, example: "NG" }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              title: { type: string }
+              source: { type: string, nullable: true }
+              url: { type: string, format: uri, nullable: true }
+              summary: { type: string }
+              published_at: { type: string, format: date-time, nullable: true }
+            required: [title, summary]
+      required: [generated_at, country, items]
