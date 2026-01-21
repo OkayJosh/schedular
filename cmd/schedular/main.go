@@ -14,17 +14,38 @@ import (
 	executionapp "github.com/okayjosh/schedular/internal/application/execution"
 	scheduleapp "github.com/okayjosh/schedular/internal/application/schedule"
 	"github.com/okayjosh/schedular/internal/domain/user"
+	"github.com/okayjosh/schedular/internal/ports"
 )
 
 func main() {
 	catalog := registry.BuildCatalog()
-	connRepo := persistence.NewMemoryConnectionRepository()
-	schedRepo := persistence.NewMemoryScheduleRepository()
-	execRepo := persistence.NewMemoryExecutionRepository()
+	var connectionRepo ports.ConnectionRepository
+	var scheduleRepo ports.ScheduleRepository
+	var executionRepo ports.ExecutionRepository
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		gormConnRepo, gormSchedRepo, gormExecRepo, closeDB, err := persistence.NewPostgresRepositories(dsn)
+		if err != nil {
+			log.Fatalf("failed to initialize postgres repositories: %v", err)
+		}
+		if closeDB != nil {
+			defer func() {
+				if err := closeDB(); err != nil {
+					log.Printf("warning: failed to close database: %v", err)
+				}
+			}()
+		}
+		connectionRepo = gormConnRepo
+		scheduleRepo = gormSchedRepo
+		executionRepo = gormExecRepo
+	} else {
+		connectionRepo = persistence.NewMemoryConnectionRepository()
+		scheduleRepo = persistence.NewMemoryScheduleRepository()
+		executionRepo = persistence.NewMemoryExecutionRepository()
+	}
 
-	connectorService := connector.NewConnectorService(catalog, connRepo, nil)
-	scheduleService := scheduleapp.NewScheduleService(catalog, connRepo, schedRepo, nil)
-	executionService := executionapp.NewExecutionService(execRepo, nil)
+	connectorService := connector.NewConnectorService(catalog, connectionRepo, nil)
+	scheduleService := scheduleapp.NewScheduleService(catalog, connectionRepo, scheduleRepo, nil)
+	executionService := executionapp.NewExecutionService(executionRepo, nil)
 	authService := auth.NewAuthService(user.User{
 		ID:        "usr_default",
 		Email:     "demo@noss.ng",
@@ -32,7 +53,7 @@ func main() {
 		Timezone:  "Africa/Lagos",
 		CreatedAt: time.Now().UTC(),
 	})
-	server := httpadapter.NewServer(connectorService, scheduleService, executionService, connRepo, authService, "schedular.yaml")
+	server := httpadapter.NewServer(connectorService, scheduleService, executionService, connectionRepo, authService, "schedular.yaml")
 
 	port := os.Getenv("PORT")
 	if port == "" {

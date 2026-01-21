@@ -28,3 +28,22 @@ Additional context is available in `docs/`, including `api-providers.md` for sup
 
 - `schedular.yaml` drives the connectors and schedules. Edit it to customize available resources before running the server.
 - The demo auth service seeds a default user in `cmd/schedular/main.go`.
+- Set `DATABASE_URL` to enable the Postgres + GORM repositories; otherwise the service uses in-memory storage.
+
+## Migrations
+
+Run migrations before starting the server in Postgres mode:
+
+```sh
+DATABASE_URL=postgres://user:pass@localhost:5432/schedular?sslmode=disable \
+  go run ./cmd/migrate up
+```
+
+Common commands:
+
+```sh
+DATABASE_URL=postgres://user:pass@localhost:5432/schedular?sslmode=disable \
+  go run ./cmd/migrate status
+DATABASE_URL=postgres://user:pass@localhost:5432/schedular?sslmode=disable \
+  go run ./cmd/migrate down
+```
